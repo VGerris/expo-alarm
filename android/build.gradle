@@ -4,8 +4,8 @@ buildscript {
     mavenCentral()
   }
   dependencies {
-    classpath 'com.android.tools.build:gradle:8.2.1'
-    classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:1.9.22'
+    classpath 'com.android.tools.build:gradle:8.11.0'
+    classpath 'org.jetbrains.kotlin:kotlin-gradle-plugin:2.1.20'
   }
 }
 
@@ -34,10 +34,10 @@ if (useManagedAndroidSdkVersions) {
   useDefaultAndroidSdkVersions()
 } else {
   project.android {
-    compileSdkVersion safeExtGet("compileSdkVersion", 34)
+    compileSdkVersion safeExtGet("compileSdkVersion", 36)
     defaultConfig {
-      minSdkVersion safeExtGet("minSdkVersion", 21)
-      targetSdkVersion safeExtGet("targetSdkVersion", 34)
+      minSdkVersion safeExtGet("minSdkVersion", 24)
+      targetSdkVersion safeExtGet("targetSdkVersion", 36)
     }
   }
 }
@@ -50,6 +50,14 @@ android {
   }
   lintOptions {
     abortOnError false
+  }
+  // Match the RN 0.83 / Expo 55 toolchain (expo-modules-core requires jvmToolchain 17)
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+  kotlinOptions {
+    jvmTarget = '17'
   }
 }
 
