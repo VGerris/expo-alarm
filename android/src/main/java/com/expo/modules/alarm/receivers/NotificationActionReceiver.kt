@@ -45,7 +45,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
             }
             val pendingIntent = android.app.PendingIntent.getBroadcast(
                 context,
-                identifier.hashCode(),
+                (identifier.hashCode() and 0x7FFFFFFF),
                 cancelIntent,
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
             )
@@ -80,7 +80,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
             val pendingIntent = android.app.PendingIntent.getBroadcast(
                 context,
-                identifier.hashCode(),
+                (identifier.hashCode() and 0x7FFFFFFF),
                 intent,
                 android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
             )

@@ -5,14 +5,16 @@ export type AlarmTriggerInput = {
   title: string;
   /** Body/description of the alarm */
   body?: string;
-  /** Date and time when the alarm should trigger */
-  date: Date;
+  /** Unix timestamp (milliseconds) when the alarm should trigger */
+  date: number;
   /** Whether the alarm should repeat */
   repeating?: boolean;
   /** Repeat interval in milliseconds (for repeating alarms) */
   repeatInterval?: number;
   /** Sound to play (optional, uses default if not specified) */
   sound?: string;
+  /** Whether the alarm is currently enabled */
+  enabled?: boolean;
 };
 
 export type AlarmInfo = {
@@ -22,8 +24,8 @@ export type AlarmInfo = {
   title: string;
   /** Body/description of the alarm */
   body?: string;
-  /** Date and time when the alarm should trigger */
-  date: Date;
+  /** Unix timestamp (milliseconds) when the alarm should trigger */
+  date: number;
   /** Whether the alarm should repeat */
   repeating: boolean;
   /** Repeat interval in milliseconds (for repeating alarms) */
@@ -43,7 +45,7 @@ export type AlarmTriggeredEventPayload = {
   identifier: string;
   title: string;
   body?: string;
-  date: Date;
+  date: number;
 };
 
 export type AlarmDismissedEventPayload = {

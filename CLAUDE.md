@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-This is an Expo module called `expo-alarm` that provides cross-platform alarm scheduling functionality for Android, iOS, and Web. The module uses AlarmManager on Android, UserNotifications on iOS (with AlarmKit structure ready for iOS 16+), and browser notifications on web as a fallback.
+This is an Expo module called `expo-alarm` that provides cross-platform alarm scheduling functionality for Android, iOS, and Web. The module uses AlarmManager on Android, UserNotifications on iOS, and browser notifications on web as a fallback. Alarm sounds are bundled with the module (`android/src/main/res/raw/alarm.mp3`, `ios/Resources/alarm.mp3` exposed via the `ExpoAlarmResources` pod resource bundle).
 
 ## Development Commands
 
@@ -27,17 +27,19 @@ This is an Expo module called `expo-alarm` that provides cross-platform alarm sc
   - `ExpoAlarmModule.web.ts` - Web implementation using browser notifications and setTimeout
   - `index.ts` - Main export file
 
-- **Android Layer** (`android/src/main/java/expo/modules/alarm/`):
-  - `ExpoAlarmModule.kt` - Android native module with AlarmManager integration and SharedPreferences storage
-  - `AlarmReceiver.kt` - BroadcastReceiver for handling alarm triggers and notifications
-  - `AlarmDismissReceiver.kt` - BroadcastReceiver for handling alarm dismissals
-  - `AlarmService.kt` - Foreground service for alarm handling
-  - `BootReceiver.kt` - Handles device boot to reschedule alarms
-  - `NotificationActionReceiver.kt` - Handles dismiss/snooze notification actions
+- **Android Layer** (two packages):
+  - `android/src/main/java/expo/modules/alarm/ExpoAlarmModule.kt` - the Expo module (JS-facing API, SharedPreferences storage); the only module registered in `expo-module.config.json`
+  - `android/src/main/java/com/expo/modules/alarm/` - internal implementation:
+    - `AlarmScheduler.kt` - AlarmManager scheduling
+    - `AlarmService.kt` - foreground service that rings the alarm (plays `res/raw` sound, overrides ringer mode while firing)
+    - `AlarmActivity.kt` - full-screen alarm activity
+    - `receivers/AlarmReceiver.kt` - BroadcastReceiver for alarm triggers
+    - `receivers/BootReceiver.kt` - reschedules alarms after device boot
+    - `receivers/NotificationActionReceiver.kt` - handles dismiss/snooze notification actions
 
 - **iOS Layer** (`ios/`):
-  - `ExpoAlarmModule.swift` - iOS native module with UserNotifications framework and UserDefaults storage
-  - Conditional AlarmKit integration for iOS 16+ (structure ready, falls back to UserNotifications)
+  - `ExpoAlarmModule.swift` - iOS native module with UserNotifications framework, UserDefaults storage, and AVAudioPlayer-based in-app alarm firing
+  - `Resources/alarm.mp3` - custom alarm sound, packaged as the `ExpoAlarmResources` pod resource bundle
 
 ### Module Configuration
 - `expo-module.config.json` defines platform-specific module mappings
@@ -65,12 +67,13 @@ The `example/` directory contains a complete React Native app demonstrating:
   - Boot receiver reschedules alarms after device restart
   - Full notification action support (dismiss/snooze)
 - **iOS Implementation**: 
-  - Uses UserNotifications framework with UNCalendarNotificationTrigger for one-time and UNTimeIntervalNotificationTrigger for repeating
-  - Ready for AlarmKit integration on iOS 16+ (currently falls back to notifications)
+  - Uses UserNotifications with UNCalendarNotificationTrigger for both one-time and repeating alarms (repeating matches hour/minute/weekday with `repeats: true`)
+  - Plays the alarm via AVAudioPlayer when the app process is alive; delivered notifications use `alarm.mp3` (note: UNNotificationSound resolves names against the app's main bundle, not the pod resource bundle, and `.critical` interruption level requires Apple's critical-alerts entitlement)
+  - `checkPendingAlarmFromNotificationAsync()` (iOS only) reports an alarm whose notification was tapped while the app was in the background
   - Alarm data persisted in UserDefaults with JSON serialization
 - **Web Implementation**: 
   - Limited functionality using browser notifications and setTimeout
-  - Reports isSupported() as false due to limitations
+  - `isSupported()` returns true when the browser exposes the Notification API
   - In-memory alarm storage (does not persist across page reloads)
 - Platform-specific code automatically resolved by Expo module system
 - Event-driven architecture for alarm lifecycle management with `alarmTriggered` and `alarmDismissed` events
@@ -86,13 +89,15 @@ The `example/` directory contains a complete React Native app demonstrating:
 All platform implementations expose the same JavaScript interface:
 - `isSupported()` - Platform capability check
 - `requestPermissionsAsync()` / `getPermissionsAsync()` - Permission handling
-- `scheduleAlarmAsync(AlarmTriggerInput)` - Schedule alarms with identifier, title, body, date, repeating options
+- `scheduleAlarmAsync(AlarmTriggerInput)` - Schedule alarms with identifier, title, body, date (unix ms), repeating, sound, enabled options
 - `cancelAlarmAsync(identifier)` / `cancelAllAlarmsAsync()` - Alarm cancellation
 - `getAllAlarmsAsync()` / `getAlarmAsync(identifier)` / `hasAlarmAsync(identifier)` - Alarm retrieval and checking
+- `setAlarmEnabledAsync({ identifier, enabled })` - Toggle an existing alarm without rescheduling from JS
+- `checkPendingAlarmFromNotificationAsync()` - iOS only; surfaces alarms triggered by a tapped notification
 
 ## Data Persistence
-- **Android**: SharedPreferences with `alarm_${identifier}` keys, JSON serialized AlarmInfo objects
-- **iOS**: UserDefaults with single `ExpoAlarmModule_alarms` key containing all alarms dictionary
+- **Android**: SharedPreferences (file `ExpoAlarmModule`) with `alarm_${identifier}` keys, JSON serialized AlarmInfo objects
+- **iOS**: UserDefaults with `alarm_${identifier}` keys (same pattern as Android), JSON serialized
 - **Web**: In-memory Map storage (not persistent)
 
 ## Testing and Development
@@ -109,10 +114,11 @@ Module automatically declares the following in AndroidManifest.xml:
 - `android.permission.FOREGROUND_SERVICE` - For foreground alarm service
 - `android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK` - For media playback service type (Android 14+)
 - `android.permission.POST_NOTIFICATIONS` - For showing alarm notifications
+- `android.permission.USE_FULL_SCREEN_INTENT` - For the full-screen alarm activity
 - `android.permission.WAKE_LOCK` - To wake device when alarm triggers
 
 ## Package Information
-- **Package Name**: `@VGerris/expo-alarm`
-- **Version**: 0.1.0
+- **Package Name**: `@vgerris/expo-alarm`
+- **Version**: 0.1.6
 - **Repository**: https://github.com/VGerris/expo-alarm
 - **NPM Registry**: https://registry.npmjs.org/

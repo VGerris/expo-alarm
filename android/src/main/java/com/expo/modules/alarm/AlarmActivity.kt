@@ -14,9 +14,10 @@ import android.widget.TextView
 import android.widget.LinearLayout
 import com.expo.modules.alarm.receivers.AlarmReceiver
 
-class AlarmActivity : Activity() {
+  class AlarmActivity : Activity() {
     private var alarmIdentifier: String? = null
     private var dismissReceiver: BroadcastReceiver? = null
+    private var brightnessAnimator: android.animation.ObjectAnimator? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -97,9 +98,56 @@ class AlarmActivity : Activity() {
         window.setLayout(cardWidth, WindowManager.LayoutParams.WRAP_CONTENT)
 
         alarmIdentifier = identifier
+
+        // Gradual brightness ramp: start dim, fade to full over 5 seconds
+        startBrightnessRamp()
+    }
+
+    private fun startBrightnessRamp() {
+        try {
+            brightnessAnimator?.cancel()
+            brightnessAnimator = android.animation.ObjectAnimator.ofFloat(
+                window.attributes,
+                "screenBrightness",
+                0.05f,  // Start very dim (5% — nearly dark)
+                1.0f    // End fully bright
+            ).apply {
+                duration = 5000  // 5 seconds
+                interpolator = android.view.animation.LinearInterpolator()
+                addUpdateListener { animation ->
+                    val brightness = animation.animatedValue as Float
+                    window.attributes = window.attributes.apply {
+                        screenBrightness = brightness
+                    }
+                }
+                addListener(object : android.animation.AnimatorListenerAdapter() {
+                    override fun onAnimationEnd(animation: android.animation.Animator) {
+                        // Ensure brightness is fully on at the end
+                        window.attributes = window.attributes.apply {
+                            screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL
+                        }
+                        brightnessAnimator = null
+                    }
+                    override fun onAnimationCancel(animation: android.animation.Animator) {
+                        brightnessAnimator = null
+                    }
+                })
+            }
+            brightnessAnimator?.start()
+            android.util.Log.d("ExpoAlarm", "Brightness ramp started in AlarmActivity: 0.05 -> 1.0 over 5s")
+        } catch (e: Exception) {
+            android.util.Log.w("ExpoAlarm", "Failed to start brightness ramp", e)
+        }
+    }
+
+    private fun stopBrightnessRamp() {
+        brightnessAnimator?.cancel()
+        brightnessAnimator = null
     }
 
     private fun dismissAlarm() {
+        stopBrightnessRamp()
+
         val serviceIntent = Intent(this, AlarmService::class.java).apply {
             action = "STOP_ALARM"
             putExtra("identifier", alarmIdentifier)
@@ -112,7 +160,7 @@ class AlarmActivity : Activity() {
         }
         val pendingIntent = android.app.PendingIntent.getBroadcast(
             this,
-            alarmIdentifier?.hashCode() ?: 0,
+            (alarmIdentifier?.hashCode() ?: 0) and 0x7FFFFFFF,
             cancelIntent,
             android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
         )
@@ -127,6 +175,7 @@ class AlarmActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopBrightnessRamp()
         dismissReceiver?.let {
             unregisterReceiver(it)
         }

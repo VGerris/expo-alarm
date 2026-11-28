@@ -26,4 +26,10 @@ Pod::Spec.new do |s|
   }
 
   s.source_files = "**/*.{h,m,mm,swift,hpp,cpp}"
+
+  # Bundle alarm sound file for notification sounds
+  s.resource_bundles = {
+    'ExpoAlarmResources' => ['Resources/**/*.mp3']
+  }
+  s.prepare_command = 'mkdir -p Resources'
 end

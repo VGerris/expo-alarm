@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.SystemClock
 import com.expo.modules.alarm.receivers.AlarmReceiver
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
@@ -47,7 +48,7 @@ object AlarmScheduler {
                 putExtra("sound", sound)
             }
 
-            val requestCode = identifier.hashCode()
+            val requestCode = SystemClock.uptimeMillis().toInt() and 0x7FFFFFFF
             val pendingIntent = PendingIntent.getBroadcast(
                 context,
                 requestCode,
@@ -55,19 +56,33 @@ object AlarmScheduler {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val triggerTime = if (dateMillis < currentTime) currentTime else dateMillis
+            // Skip alarms that already fired (past date) — don't fire them immediately
+            if (dateMillis < currentTime) {
+                // For repeating alarms, reschedule for next occurrence
+                if (repeating && repeatInterval != null) {
+                    val nextTrigger = calculateNextTrigger(dateMillis, repeatInterval, currentTime)
+                    alarmManager.setRepeating(
+                        AlarmManager.RTC_WAKEUP,
+                        nextTrigger,
+                        repeatInterval,
+                        pendingIntent
+                    )
+                }
+                // For non-repeating alarms, skip entirely (they already fired)
+                continue
+            }
 
             if (repeating && repeatInterval != null) {
                 alarmManager.setRepeating(
                     AlarmManager.RTC_WAKEUP,
-                    triggerTime,
+                    dateMillis,
                     repeatInterval,
                     pendingIntent
                 )
             } else {
                 alarmManager.setExactAndAllowWhileIdle(
                     AlarmManager.RTC_WAKEUP,
-                    triggerTime,
+                    dateMillis,
                     pendingIntent
                 )
             }
@@ -88,5 +103,21 @@ object AlarmScheduler {
         }
 
         return alarms
+    }
+
+    /**
+     * Calculate the next trigger time for a repeating alarm that has already passed.
+     * Adds repeatInterval milliseconds repeatedly until the result is >= currentTime.
+     */
+    private fun calculateNextTrigger(
+        originalDateMillis: Long,
+        repeatInterval: Long,
+        currentTime: Long
+    ): Long {
+        var nextTrigger = originalDateMillis
+        while (nextTrigger < currentTime) {
+            nextTrigger += repeatInterval
+        }
+        return nextTrigger
     }
 }

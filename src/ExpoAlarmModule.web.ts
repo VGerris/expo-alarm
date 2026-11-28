@@ -59,7 +59,7 @@ class ExpoAlarmModule extends NativeModule<ExpoAlarmModuleEvents> {
     this.alarms.set(alarm.identifier, alarmInfo);
 
     const now = new Date().getTime();
-    const triggerTime = alarm.date.getTime();
+    const triggerTime = alarm.date;
     const delay = triggerTime - now;
 
     if (delay > 0) {
@@ -91,7 +91,7 @@ class ExpoAlarmModule extends NativeModule<ExpoAlarmModuleEvents> {
 
     // Handle repeating alarms
     if (alarm.repeating && alarm.repeatInterval) {
-      const nextDate = new Date(alarm.date.getTime() + alarm.repeatInterval);
+      const nextDate = alarm.date + alarm.repeatInterval;
       const updatedAlarm = { ...alarm, date: nextDate };
       this.alarms.set(alarm.identifier, updatedAlarm);
 
@@ -153,7 +153,7 @@ class ExpoAlarmModule extends NativeModule<ExpoAlarmModuleEvents> {
       }
 
       const now = new Date().getTime();
-      const delay = alarm.date.getTime() - now;
+      const delay = alarm.date - now;
 
       if (delay > 0) {
         const timeout = setTimeout(() => {
