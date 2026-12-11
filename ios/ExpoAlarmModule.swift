@@ -2,6 +2,22 @@ import ExpoModulesCore
 import UserNotifications
 import AVFoundation
 import Foundation
+import os
+
+private let alarmLog = Logger(subsystem: "com.vgerris.expo-alarm", category: "scheduling")
+#if canImport(AlarmKit)
+import AlarmKit
+import ActivityKit
+import SwiftUI
+#endif
+
+// Metadata payload for AlarmKit alarms (must conform to AlarmMetadata).
+#if canImport(AlarmKit)
+@available(iOS 26.1, *)
+struct ExpoAlarmMetadata: AlarmMetadata, Sendable {
+  let alarmId: String
+}
+#endif
 
 public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDelegate {
   public private(set) weak var appContext: AppContext?
@@ -13,9 +29,13 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
 
   // MARK: - Private State
   private var audioPlayer: AVAudioPlayer?
+  private var firingVolume: Float = 1
   private var isFiring = false
   private var currentFiringAlarmId: String?
   private var pendingAlarmFromNotification: (identifier: String, title: String, body: String?, sound: String?)?
+  private var alarmKitWatchTask: Task<Void, Never>?
+  // Maps AlarmKit UUID string -> app identifier for alarms we scheduled.
+  private var alarmKitIdMap: [String: String] = [:]
 
   // MARK: - Sound Resolution
   // The alarm.mp3 is bundled in ExpoAlarmResources.bundle (not the main app bundle).
@@ -48,6 +68,178 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
     }
     return nil
   }
+
+  // MARK: - AlarmKit (iOS 26+)
+  // AlarmKit gives real alarm behavior: lock-screen presentation, screen wake,
+  // sound that ignores the silent switch, system Stop button — no special
+  // entitlement required (unlike critical alerts).
+
+  #if canImport(AlarmKit)
+  private func alarmKitUUID(for identifier: String) -> UUID {
+    if let u = UUID(uuidString: identifier) {
+      alarmKitIdMap[u.uuidString] = identifier
+      persistAlarmKitMapping(uuid: u.uuidString, identifier: identifier)
+      return u
+    }
+    let key = "alarmkit_uuid_\(identifier)"
+    if let s = UserDefaults.standard.string(forKey: key), let u = UUID(uuidString: s) {
+      alarmKitIdMap[u.uuidString] = identifier
+      return u
+    }
+    let u = UUID()
+    UserDefaults.standard.set(u.uuidString, forKey: key)
+    alarmKitIdMap[u.uuidString] = identifier
+    persistAlarmKitMapping(uuid: u.uuidString, identifier: identifier)
+    return u
+  }
+
+  private func persistAlarmKitMapping(uuid: String, identifier: String) {
+    UserDefaults.standard.set(identifier, forKey: "alarmkit_id_\(uuid)")
+  }
+
+  private func identifier(forAlarmKitUUID uuid: String) -> String? {
+    if let id = alarmKitIdMap[uuid] { return id }
+    if let id = UserDefaults.standard.string(forKey: "alarmkit_id_\(uuid)") {
+      alarmKitIdMap[uuid] = id
+      return id
+    }
+    return nil
+  }
+
+  @available(iOS 26.1, *)
+  private func localeWeekday(fromCalendarWeekday weekday: Int) -> Locale.Weekday {
+    switch weekday {
+    case 1: return .sunday
+    case 2: return .monday
+    case 3: return .tuesday
+    case 4: return .wednesday
+    case 5: return .thursday
+    case 6: return .friday
+    default: return .saturday
+    }
+  }
+
+  @available(iOS 26.1, *)
+  private func scheduleWithAlarmKit(
+    identifier: String,
+    title: String,
+    body: String?,
+    date: Date,
+    repeating: Bool,
+    repeatInterval: TimeInterval?,
+    sound: String?
+  ) async throws {
+    let state = try await AlarmManager.shared.requestAuthorization()
+    alarmLog.info("AlarmKit authorization state = \(String(describing: state), privacy: .public)")
+    guard state == .authorized else {
+      throw NSError(domain: "ExpoAlarm", code: 403, userInfo: [NSLocalizedDescriptionKey: "Alarm access not granted (state: \(state)). Enable it in Settings > Apps > Calarm > Alarms."])
+    }
+    alarmLog.info("AlarmKit scheduling id=\(identifier, privacy: .public) repeating=\(repeating) date=\(date, privacy: .public) sound=\(sound ?? "default", privacy: .public)")
+
+    let alert = AlarmPresentation.Alert(title: "\(title)")
+    let presentation = AlarmPresentation(alert: alert)
+    let attributes = AlarmAttributes<ExpoAlarmMetadata>(
+      presentation: presentation,
+      metadata: ExpoAlarmMetadata(alarmId: identifier),
+      tintColor: .orange)
+
+    let schedule: Alarm.Schedule
+    if repeating {
+      let comps = Calendar.current.dateComponents([.hour, .minute, .weekday], from: date)
+      let weekday = localeWeekday(fromCalendarWeekday: comps.weekday ?? 1)
+      schedule = .relative(Alarm.Schedule.Relative(
+        time: Alarm.Schedule.Relative.Time(hour: comps.hour ?? 0, minute: comps.minute ?? 0),
+        repeats: .weekly([weekday])))
+    } else {
+      schedule = .fixed(date)
+    }
+
+    // Play the app's own alarm sound (sea sound) if provided, else system default.
+    let alertSound: AlertConfiguration.AlertSound
+    if let sound = sound, !sound.isEmpty {
+      alertSound = .named(sound)
+    } else {
+      alertSound = .default
+    }
+
+    let configuration = AlarmManager.AlarmConfiguration<ExpoAlarmMetadata>.alarm(
+      schedule: schedule,
+      attributes: attributes,
+      sound: alertSound)
+
+    let uuid = alarmKitUUID(for: identifier)
+
+    do {
+      _ = try await AlarmManager.shared.schedule(id: uuid, configuration: configuration)
+    } catch {
+      alarmLog.error("AlarmKit schedule failed: \(error.localizedDescription, privacy: .public)")
+      throw NSError(domain: "ExpoAlarm", code: 500, userInfo: [NSLocalizedDescriptionKey: "Failed to schedule alarm: \(error.localizedDescription)"])
+    }
+
+    self.storeAlarmInfo(identifier: identifier, alarmData: [
+      "identifier": identifier,
+      "title": title,
+      "body": body as Any,
+      "date": (date.timeIntervalSince1970 * 1000).rounded(),
+      "repeating": repeating,
+      "repeatInterval": repeatInterval as Any,
+      "sound": sound as Any,
+      "enabled": true
+    ])
+  }
+
+  @available(iOS 26.1, *)
+  private func cancelAlarmKit(identifier: String) async {
+    let uuid = alarmKitUUID(for: identifier)
+    try? await AlarmManager.shared.cancel(id: uuid)
+  }
+
+  // Watch AlarmKit state changes to relay fired/stopped alarms to JS.
+  @available(iOS 26.1, *)
+  private func startAlarmKitWatcher() {
+    alarmKitWatchTask?.cancel()
+    alarmKitWatchTask = Task { [weak self] in
+      var lastStates: [String: Alarm.State] = [:]
+      do {
+        for await alarms in AlarmManager.shared.alarmUpdates {
+          guard let self = self else { return }
+          var current: [String: Alarm.State] = [:]
+          for alarm in alarms { current[alarm.id.uuidString] = alarm.state }
+
+          for alarm in alarms {
+            let uuid = alarm.id.uuidString
+            let identifier = self.identifier(forAlarmKitUUID: uuid) ?? uuid
+            if alarm.state == .alerting && lastStates[uuid] != .alerting {
+              // System already rings + vibrates; just inform JS for its UI.
+              let title = self.getStoredAlarmInfo(identifier: identifier)?["title"] as? String ?? "Alarm"
+              #if canImport(UIKit)
+              // Keep the screen lit while our in-app UI mirrors the ringing alarm.
+              DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
+              #endif
+              self.appContext?.eventEmitter?.sendEvent(withName: "alarmTriggered", body: [
+                "alarmId": identifier,
+                "title": title,
+                "body": NSNull(),
+                "sound": NSNull()
+              ] as [String: Any])
+            }
+          }
+          for (uuid, prev) in lastStates where current[uuid] == nil {
+            if let identifier = self.identifier(forAlarmKitUUID: uuid) {
+              self.appContext?.eventEmitter?.sendEvent(withName: "alarmDismissed", body: [
+                "alarmId": identifier
+              ] as [String: Any])
+              #if canImport(UIKit)
+              DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+              #endif
+            }
+          }
+          lastStates = current
+        }
+      } catch {}
+    }
+  }
+  #endif
 
   // MARK: - Alarm Scheduling
   private func scheduleWithNotifications(
@@ -161,6 +353,58 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
     ])
   }
 
+  // Unified schedule: AlarmKit on iOS 26+, notifications below that.
+  private func scheduleAlarm(
+    identifier: String,
+    title: String,
+    body: String?,
+    date: Date,
+    repeating: Bool,
+    repeatInterval: TimeInterval?,
+    sound: String?
+  ) async throws -> String? {
+    var alarmKitDiag: String? = nil
+    #if canImport(AlarmKit)
+    if #available(iOS 26.1, *) {
+      do {
+        try await scheduleWithAlarmKit(
+          identifier: identifier,
+          title: title,
+          body: body,
+          date: date,
+          repeating: repeating,
+          repeatInterval: repeatInterval,
+          sound: sound)
+        alarmLog.info("scheduled via AlarmKit OK id=\(identifier, privacy: .public)")
+        return nil
+      } catch {
+        // requestAuthorization throws when access is denied; any AlarmKit
+        // failure degrades to the notification path rather than failing hard.
+        alarmKitDiag = String(describing: error)
+        alarmLog.warning("AlarmKit attempt failed, falling back to notifications: \(String(describing: error), privacy: .public)")
+      }
+    }
+    #endif
+    try await scheduleWithNotifications(
+      identifier: identifier,
+      title: title,
+      body: body,
+      date: date,
+      repeating: repeating,
+      repeatInterval: repeatInterval,
+      sound: sound)
+
+    // Make the fallback reason visible on-device (device logs are filtered).
+    if let diag = alarmKitDiag {
+      let content = UNMutableNotificationContent()
+      content.title = "ALARMKIT FALLBACK"
+      content.body = String(diag.prefix(300))
+      let request = UNNotificationRequest(identifier: "akdiag-\(UUID().uuidString)", content: content, trigger: nil)
+      try? await UNUserNotificationCenter.current().add(request)
+    }
+    return alarmKitDiag
+  }
+
   // MARK: - Alarm Management
   private func storeAlarmInfo(identifier: String, alarmData: [String: Any]) {
     let defaults = UserDefaults.standard
@@ -194,7 +438,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
   private func getAllStoredAlarms() -> [[String: Any]] {
     var alarms: [[String: Any]] = []
     let defaults = UserDefaults.standard
-    let allKeys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("alarm_") }
+    let allKeys = defaults.dictionaryRepresentation().keys.filter { $0.hasPrefix("alarm_") && !$0.hasPrefix("alarmkit_") }
 
     for key in allKeys {
       guard let data = defaults.data(forKey: key) else { continue }
@@ -212,6 +456,11 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
 
   private func cancelNotification(identifier: String) {
     UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [identifier])
+    #if canImport(AlarmKit)
+    if #available(iOS 26.1, *) {
+      Task { [weak self] in await self?.cancelAlarmKit(identifier: identifier) }
+    }
+    #endif
     removeStoredAlarmInfo(identifier: identifier)
   }
 
@@ -220,6 +469,11 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
     guard !isFiring else { return }
     isFiring = true
     currentFiringAlarmId = identifier
+
+    // Keep the screen on while the alarm is ringing (unlocked case).
+    #if canImport(UIKit)
+    DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
+    #endif
 
     // Stop any existing sound
     stopSound()
@@ -240,6 +494,10 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
     guard isFiring else { return }
     isFiring = false
     currentFiringAlarmId = nil
+
+    #if canImport(UIKit)
+    DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+    #endif
 
     // Stop sound
     stopSound()
@@ -296,6 +554,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       do {
         let player = try AVAudioPlayer(contentsOf: url!)
+        player.volume = self?.firingVolume ?? 1
         self?.audioPlayer = player
         player.play()
       } catch {
@@ -369,6 +628,23 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
 
       // Set this module as the delegate to receive notification events
       UNUserNotificationCenter.current().delegate = self
+
+      #if canImport(AlarmKit)
+      if #available(iOS 26.1, *) {
+        // Relay AlarmKit fired/stopped transitions to JS while the app is alive.
+        self.startAlarmKitWatcher()
+        // Ask for alarm access at startup: scheduling-time prompts get missed,
+        // and once denied AlarmKit never prompts again (docs: all schedules fail).
+        Task {
+          let state = try? await AlarmManager.shared.requestAuthorization()
+          alarmLog.info("Startup AlarmKit authorization = \(String(describing: state), privacy: .public)")
+        }
+      }
+      #endif
+    }
+
+    OnDestroy {
+      self.alarmKitWatchTask?.cancel()
     }
 
     // isSupported
@@ -407,7 +683,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
     }
 
     // scheduleAlarmAsync
-    AsyncFunction("scheduleAlarmAsync") { (alarmData: [String: Any]) in
+    AsyncFunction("scheduleAlarmAsync") { (alarmData: [String: Any]) -> [String: Any] in
       let identifier = alarmData["identifier"] as! String
       let title = alarmData["title"] as! String
       let body = alarmData["body"] as? String
@@ -426,8 +702,8 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
       // Cancel existing alarm with same identifier
       cancelNotification(identifier: identifier)
 
-      // Schedule with notifications
-      try await scheduleWithNotifications(
+      // Schedule (AlarmKit on iOS 26+, notifications below)
+      let alarmKitError = try await scheduleAlarm(
         identifier: identifier,
         title: title,
         body: body,
@@ -436,6 +712,73 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
         repeatInterval: repeatInterval,
         sound: sound
       )
+      return ["scheduled": true, "alarmKitError": alarmKitError as Any]
+    }
+
+    // stopAlarmAsync — silence a ringing alarm but keep its schedule
+    // (a repeating alarm must still fire next week; cancel removes it).
+    AsyncFunction("stopAlarmAsync") { (identifier: String) in
+      #if canImport(AlarmKit)
+      if #available(iOS 26.1, *) {
+        let uuid = self.alarmKitUUID(for: identifier)
+        try? await AlarmManager.shared.stop(id: uuid)
+      }
+      #endif
+      UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [identifier])
+      if self.isFiring {
+        self.stopFiringAlarm(identifier: identifier)
+      } else {
+        self.appContext?.eventEmitter?.sendEvent(withName: "alarmDismissed", body: [
+          "alarmId": identifier
+        ] as [String: Any])
+      }
+      #if canImport(UIKit)
+      DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+      #endif
+    }
+
+    // silenceSystemAlarmAsync — stop the system (AlarmKit) alarm presentation
+    // without emitting dismissed events or touching our own player. Used for
+    // the sunrise takeover: JS re-plays the sound with a volume ramp.
+    AsyncFunction("silenceSystemAlarmAsync") { (identifier: String) in
+      #if canImport(AlarmKit)
+      if #available(iOS 26.1, *) {
+        let uuid = self.alarmKitUUID(for: identifier)
+        try? await AlarmManager.shared.stop(id: uuid)
+      }
+      #endif
+    }
+
+    // startAlarmSoundAsync — start our in-app AVAudioPlayer (volume 0...1
+    // controlled live via setAlarmVolumeAsync).
+    AsyncFunction("startAlarmSoundAsync") { (identifier: String) in
+      let info = self.getStoredAlarmInfo(identifier: identifier) ?? [:]
+      let title = info["title"] as? String ?? "Alarm"
+      let body = info["body"] as? String
+      let sound = info["sound"] as? String
+      self.startFiringAlarm(identifier: identifier, title: title, body: body, sound: sound)
+    }
+
+    // setAlarmVolumeAsync — live volume of the firing alarm player, 0...1.
+    AsyncFunction("setAlarmVolumeAsync") { (volume: Double) in
+      let v = Float(max(0, min(1, volume)))
+      self.firingVolume = v
+      self.audioPlayer?.volume = v
+    }
+
+    // getAlarmKitAuthorizationAsync — current AlarmKit permission state,
+    // read-only (does not trigger a prompt).
+    AsyncFunction("getAlarmKitAuthorizationAsync") { () -> String in
+      #if canImport(AlarmKit)
+      if #available(iOS 26.1, *) {
+        let state = AlarmManager.shared.authorizationState
+        alarmLog.info("AlarmKit authorizationState = \(String(describing: state), privacy: .public)")
+        return String(describing: state)
+      }
+      return "unavailable-needs-iOS-26.1"
+      #else
+      return "unavailable-no-AlarmKit"
+      #endif
     }
 
     // cancelAlarmAsync
@@ -496,7 +839,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
         let repeatInterval = alarmInfo["repeatInterval"] as? TimeInterval
         let sound = alarmInfo["sound"] as? String
 
-        try await scheduleWithNotifications(
+        try await scheduleAlarm(
           identifier: identifier,
           title: title,
           body: body,

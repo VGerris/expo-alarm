@@ -20,6 +20,9 @@ Pod::Spec.new do |s|
 
   s.dependency 'ExpoModulesCore'
 
+  # AlarmKit is iOS 26+; weak-link so the binary still loads on older iOS.
+  s.weak_frameworks = 'AlarmKit'
+
   # Swift/Objective-C compatibility
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',
