@@ -31,6 +31,15 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
   private var audioPlayer: AVAudioPlayer?
   private var firingVolume: Float = 1
   private var isFiring = false
+  private var userKeepScreenOn = false
+
+  // The idle timer is disabled while ringing or while the user pinned the
+  // screen awake from the app UI.
+  private func applyIdleTimer(_ ringing: Bool) {
+    #if canImport(UIKit)
+    DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = self.userKeepScreenOn || ringing }
+    #endif
+  }
   private var currentFiringAlarmId: String?
   private var pendingAlarmFromNotification: (identifier: String, title: String, body: String?, sound: String?)?
   private var alarmKitWatchTask: Task<Void, Never>?
@@ -214,7 +223,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
               let title = self.getStoredAlarmInfo(identifier: identifier)?["title"] as? String ?? "Alarm"
               #if canImport(UIKit)
               // Keep the screen lit while our in-app UI mirrors the ringing alarm.
-              DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = true }
+              self.applyIdleTimer(true)
               #endif
               self.appContext?.eventEmitter?.sendEvent(withName: "alarmTriggered", body: [
                 "alarmId": identifier,
@@ -230,7 +239,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
                 "alarmId": identifier
               ] as [String: Any])
               #if canImport(UIKit)
-              DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+              self.applyIdleTimer(false)
               #endif
             }
           }
@@ -294,8 +303,10 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
       }
     }
 
-    // Fall back to module alarm sound
-    if soundURL == nil {
+    // An explicitly empty sound means "system default": resolve nothing and
+    // skip the custom/critical sound setup below.
+    let useCustomSound = (sound == nil) || !(sound!.isEmpty)
+    if soundURL == nil && useCustomSound {
       soundURL = self.resolveSoundFileURL()
     }
 
@@ -317,9 +328,11 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
       content.sound = UNNotificationSound(named: UNNotificationSoundName(soundName))
     } else if let customSound = sound, !customSound.isEmpty {
       content.sound = UNNotificationSound(named: UNNotificationSoundName(customSound))
-    } else {
+    } else if useCustomSound {
       // Use critical sound with category for lock screen wake behavior
       content.sound = UNNotificationSound.criticalSoundNamed(UNNotificationSoundName("alarm.mp3"))
+    } else {
+      content.sound = UNNotificationSound.default
     }
 
     // Create trigger
@@ -733,7 +746,7 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
         ] as [String: Any])
       }
       #if canImport(UIKit)
-      DispatchQueue.main.async { UIApplication.shared.isIdleTimerDisabled = false }
+      self.applyIdleTimer(false)
       #endif
     }
 
@@ -757,6 +770,13 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
       let body = info["body"] as? String
       let sound = info["sound"] as? String
       self.startFiringAlarm(identifier: identifier, title: title, body: body, sound: sound)
+    }
+
+    // setKeepScreenOnAsync — pin the screen awake while the app runs
+    // (the alarm ringing case keeps it on regardless).
+    AsyncFunction("setKeepScreenOnAsync") { (enabled: Bool) in
+      self.userKeepScreenOn = enabled
+      self.applyIdleTimer(self.isFiring)
     }
 
     // setAlarmVolumeAsync — live volume of the firing alarm player, 0...1.
