@@ -235,6 +235,13 @@ public class ExpoAlarmModule: NSObject, AnyModule, UNUserNotificationCenterDeleg
           }
           for (uuid, prev) in lastStates where current[uuid] == nil {
             if let identifier = self.identifier(forAlarmKitUUID: uuid) {
+              // A system-side stop (Stop button, Dynamic Island) must also
+              // kill our in-app takeover player, not just notify JS.
+              if self.isFiring {
+                self.stopSound()
+                self.isFiring = false
+                self.applyIdleTimer(false)
+              }
               self.appContext?.eventEmitter?.sendEvent(withName: "alarmDismissed", body: [
                 "alarmId": identifier
               ] as [String: Any])
